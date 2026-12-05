@@ -101,6 +101,7 @@ impl TestClock {
 }
 
 /// The host's monotonic clock, in nanoseconds.
+#[cfg(unix)]
 fn mono_ns() -> u64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
@@ -145,4 +146,15 @@ mod tests {
         while !keep.wait(&wake, &mut guard, since) {}
         assert!(keep.now() - since >= 1_000_000);
     }
+}
+
+#[cfg(windows)]
+fn mono_ns() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_nanos()
+        .try_into()
+        .unwrap_or(u64::MAX)
 }

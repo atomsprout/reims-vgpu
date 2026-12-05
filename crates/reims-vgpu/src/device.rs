@@ -25,7 +25,10 @@
 //! resume), so no wait inside one is left for a harvest, and retired with the lease.
 
 use std::any::Any;
+#[cfg(unix)]
 use std::os::fd::OwnedFd;
+#[cfg(windows)]
+use std::os::windows::io::OwnedHandle as OwnedFd;
 use std::sync::Arc;
 
 use reims_vgpu_core::device::Device as CoreDevice;
@@ -272,8 +275,8 @@ impl DeviceConfig {
             memory_map_descriptor: self.memory_map.as_ref().map(|m| Arc::new(m.to_core())),
             using_iosurface_mapper: self.use_iosurface_mapper,
             enable_argument_buffers: self.argument_buffers,
-            enable_process_isolation: self.process_isolation,
-            process_isolation_follows_guest: self.process_isolation_follows_guest,
+            enable_process_isolation: self.process_isolation && !cfg!(windows),
+            process_isolation_follows_guest: self.process_isolation_follows_guest && !cfg!(windows),
             device_feature_level: self.feature_level,
             display_port_connection_types: self.display_port_connection_types,
             guest_pages,

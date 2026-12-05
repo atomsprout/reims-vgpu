@@ -137,6 +137,7 @@ const KVM_CLEAR_DIRTY_LOG: u64 = 0xc018_aec0;
 
 const _: () = assert!(size_of::<KvmDirtyLog>() == 16 && size_of::<KvmClearDirtyLog>() == 24);
 
+#[cfg(unix)]
 impl KvmLog for VmFd {
     fn get(&self, slot: u32, bitmap: &mut [u64]) -> bool {
         let mut log = KvmDirtyLog {
@@ -468,3 +469,13 @@ impl Drop for Harvester {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(windows)]
+impl KvmLog for VmFd {
+    fn get(&self, _: u32, _: &mut [u64]) -> bool {
+        false
+    }
+    fn clear(&self, _: u32, _: u64, _: u32, _: &[u64]) -> bool {
+        false
+    }
+}

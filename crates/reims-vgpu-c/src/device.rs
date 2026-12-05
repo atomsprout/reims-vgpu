@@ -7,11 +7,17 @@
 //! `ffi::host_call`: a host function that raises ends the process at the call.
 
 use std::ffi::c_void;
+#[cfg(unix)]
 use std::mem::MaybeUninit;
 use std::num::NonZeroU64;
+#[cfg(unix)]
 use std::os::fd::{FromRawFd, OwnedFd};
+#[cfg(windows)]
+mod windows;
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(windows)]
+use windows::host_page_size;
 
 use reims_vgpu::{
     AddTraceRange, CreateTask, DestroyTask, Device, DeviceConfig, Error, HostCallbacks, HostPtr,
@@ -256,10 +262,14 @@ pub struct RvgMemoryMap {
 pub struct RvgMemoryRangeFile {
     /// An open file descriptor, which the library duplicates during the create (the host may
     /// close its own afterwards), or -1 for a range with no file.
+    /// On Windows (#ifdef _WIN32), this field carries the section HANDLE truncated to
+    /// 32 bits, recovered by sign extension; -1 means none. The library duplicates it
+    /// with DuplicateHandle. The section must permit read-write views.
     pub fd: i32,
     /// 0; other values are refused.
     pub flags: u32,
     /// The file offset of the range's first byte, a multiple of the host's page size.
+    /// On Windows (#ifdef _WIN32), this is the byte offset within the section.
     pub offset: u64,
 }
 
@@ -470,7 +480,7 @@ pub(crate) unsafe fn memory_map(
     let mut m = MemoryMap::new();
     for (i, r) in ranges.iter().enumerate() {
         let file = match files.get(i) {
-            Some(f) if f.fd >= 0 => match duplicate(f.fd) {
+            Some(f) if has_file(f.fd) => match duplicate(f.fd) {
                 Ok(fd) => Some(MemoryFile {
                     fd: Arc::new(fd),
                     offset: f.offset,
@@ -505,6 +515,7 @@ pub(crate) unsafe fn memory_map(
 /// holding fewer than `offset + physical_length` bytes, or an `offset` that is not a multiple of
 /// `page`, in that order.
 fn file_refusal(r: &RvgMemoryRange, f: &RvgMemoryRangeFile, page: NonZeroU64) -> Option<String> {
+    #[cfg(unix)]
     if f.fd < -1 {
         return Some(format!("has fd {}, below -1", f.fd));
     }
@@ -514,18 +525,32 @@ fn file_refusal(r: &RvgMemoryRange, f: &RvgMemoryRangeFile, page: NonZeroU64) ->
     if f.fd == -1 {
         return None;
     }
-    let size = match file_size(f.fd) {
-        Ok(size) => size,
-        Err(e) => return Some(format!("has fd {}, which fstat cannot read: {e}", f.fd)),
-    };
-    if f.offset
-        .checked_add(r.physical_length)
-        .is_none_or(|end| size < end)
+    #[cfg(unix)]
     {
-        return Some(format!(
-            "holds {size:#x} bytes, fewer than its offset {:#x} and the range's {:#x}",
-            f.offset, r.physical_length
-        ));
+        let size = match file_size(f.fd) {
+            Ok(size) => size,
+            Err(e) => return Some(format!("has fd {}, which fstat cannot read: {e}", f.fd)),
+        };
+        if f.offset
+            .checked_add(r.physical_length)
+            .is_none_or(|end| size < end)
+        {
+            return Some(format!(
+                "holds {size:#x} bytes, fewer than its offset {:#x} and the range's {:#x}",
+                f.offset, r.physical_length
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        if f.offset.checked_add(r.physical_length).is_none() {
+            return Some("section range overflows".into());
+        }
+        if let Err(e) =
+            windows::section_holds(f.fd as isize as *mut c_void, f.offset, r.physical_length)
+        {
+            return Some(format!("section cannot be mapped read-write: {e}"));
+        }
     }
     if f.offset % page != 0 {
         return Some(format!(
@@ -538,6 +563,7 @@ fn file_refusal(r: &RvgMemoryRange, f: &RvgMemoryRangeFile, page: NonZeroU64) ->
 
 /// The host's page size (`sysconf(_SC_PAGESIZE)`, which does not fail): 16 KiB on arm64 macOS,
 /// 4 KiB on x86-64.
+#[cfg(unix)]
 fn host_page_size() -> NonZeroU64 {
     // SAFETY: a query of a constant; it reads and writes no memory of the caller's.
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
@@ -548,6 +574,7 @@ fn host_page_size() -> NonZeroU64 {
 }
 
 /// The size of the file `fd` names (`fstat`).
+#[cfg(unix)]
 fn file_size(fd: i32) -> std::io::Result<u64> {
     let mut st = MaybeUninit::<libc::stat>::zeroed();
     // SAFETY: `st` is a writable `struct stat`; an `fd` that names no open file is an error the
@@ -561,6 +588,7 @@ fn file_size(fd: i32) -> std::io::Result<u64> {
 }
 
 /// A duplicate of `fd`, close-on-exec (`fcntl(F_DUPFD_CLOEXEC)`), which the map holds.
+#[cfg(unix)]
 fn duplicate(fd: i32) -> std::io::Result<OwnedFd> {
     // SAFETY: `fcntl` reads and writes no memory of the caller's; an `fd` that names no open
     // file is an error the call returns.
@@ -588,7 +616,7 @@ const _: () = assert!(
 /// The host's dirty source as the Rust API's, its functions called under `ffi::host_call`; `None`
 /// for a source that is none (`RvgDirtySource`).
 fn dirty_source(t: &Arc<Table>, d: &RvgDirtySource) -> Option<DirtySource> {
-    if d.kvm_vm_fd < 0 || d.for_each_slot.is_none() {
+    if cfg!(windows) || d.kvm_vm_fd < 0 || d.for_each_slot.is_none() {
         return None;
     }
     Some(DirtySource {
@@ -1099,3 +1127,18 @@ pub unsafe extern "C" fn rvg_device_did_resume(device: *mut RvgDevice) {
 
 #[cfg(test)]
 mod tests;
+
+fn has_file(fd: i32) -> bool {
+    #[cfg(unix)]
+    {
+        fd >= 0
+    }
+    #[cfg(windows)]
+    {
+        fd != -1
+    }
+}
+#[cfg(windows)]
+fn duplicate(fd: i32) -> std::io::Result<std::os::windows::io::OwnedHandle> {
+    windows::duplicate(fd as isize as *mut c_void)
+}

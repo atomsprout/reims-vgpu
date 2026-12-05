@@ -27,6 +27,10 @@ pub mod managed;
 pub mod ops;
 pub mod region;
 mod ring;
+#[cfg(unix)]
+mod wake;
+#[cfg(windows)]
+#[path = "wake_windows.rs"]
 mod wake;
 pub mod wire;
 

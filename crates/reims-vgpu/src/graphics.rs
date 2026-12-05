@@ -34,7 +34,10 @@
 
 use std::borrow::Cow;
 use std::marker::PhantomData;
+#[cfg(unix)]
 use std::os::fd::RawFd;
+#[cfg(windows)]
+type RawFd = i32;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
@@ -70,8 +73,8 @@ use reims_graphics::{
     CompleteAnswer, CompletionPoster, CursorImage, Host, Mode, PresentAnswer, QueueClaim, Scanout,
     Screen,
 };
-use reims_vgpu_core::host::HostQueue;
 use reims_vgpu_core::guest::records::GuestPages;
+use reims_vgpu_core::host::HostQueue;
 use reims_vgpu_core::memory::map::MemoryMap as CoreMemoryMap;
 use reims_vgpu_core::num::ToU64;
 use reims_vgpu_core::platform::command::CommandBuffer as _;

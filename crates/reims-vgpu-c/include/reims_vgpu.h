@@ -480,6 +480,12 @@ typedef struct {
 typedef struct {
   // An open file descriptor, which the library duplicates during the create (the host may
   // close its own afterwards), or -1 for a range with no file.
+#ifdef _WIN32
+  /* Section HANDLE truncated to 32 bits and recovered by sign extension; -1 means
+   * none. The library duplicates it with DuplicateHandle and maps read-write views.
+   * offset is the byte offset in the section. Keep the host mapping writable and
+   * alive until every device using this memory map has been released. */
+#endif
   int32_t fd;
   // 0; other values are refused.
   uint32_t flags;

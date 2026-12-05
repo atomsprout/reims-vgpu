@@ -415,10 +415,13 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
         let device = platform.metal_device(None)?;
         let queue = queue(&device)?;
         // SAFETY: sysconf reads a constant of the host's.
+        #[cfg(unix)]
         let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
             .ok()
             .filter(|p| p.is_power_of_two())
             .unwrap_or(0x4000);
+        #[cfg(windows)]
+        let page = 0x1000;
         Some(ScanoutDraw {
             platform,
             device,

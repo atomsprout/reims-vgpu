@@ -149,7 +149,10 @@
 //! commands go unanswered. A completion ring whose guest count is out of reach gets no event
 //! until the reset.
 
+#[cfg(windows)]
+use crate::wake::{AsRawFd, OwnedFd, RawFd};
 use std::collections::{HashMap, VecDeque};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -2805,6 +2808,7 @@ fn submit_room() -> Vec<u8> {
 }
 
 /// The host's monotonic clock, in nanoseconds.
+#[cfg(unix)]
 fn now_ns() -> u64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
@@ -2819,3 +2823,14 @@ fn now_ns() -> u64 {
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(windows)]
+fn now_ns() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_nanos()
+        .try_into()
+        .unwrap_or(u64::MAX)
+}

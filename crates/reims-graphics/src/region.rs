@@ -77,6 +77,7 @@ impl Region {
             return None;
         }
         // SAFETY: a fresh anonymous mapping, at an address the kernel picks.
+        #[cfg(unix)]
         let base = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -87,6 +88,15 @@ impl Region {
                 0,
             )
         };
+        #[cfg(windows)]
+        let base = unsafe {
+            windows_sys::Win32::System::Memory::VirtualAlloc(std::ptr::null(), len, 0x3000, 4)
+        };
+        #[cfg(windows)]
+        if base.is_null() {
+            return None;
+        }
+        #[cfg(unix)]
         if base == libc::MAP_FAILED {
             return None;
         }
@@ -429,7 +439,10 @@ impl Drop for Region {
             Some(memory) => drop(memory),
             // SAFETY: the mapping `new` made, which nothing reaches after this.
             None => unsafe {
+                #[cfg(unix)]
                 libc::munmap(self.base.cast(), self.len);
+                #[cfg(windows)]
+                windows_sys::Win32::System::Memory::VirtualFree(self.base.cast(), 0, 0x8000);
             },
         }
     }
@@ -467,7 +480,10 @@ mod tests {
         impl Drop for Holder {
             fn drop(&mut self) {
                 // SAFETY: the test's own mapping, which nothing reaches after the region drops.
-                unsafe { libc::munmap(std::ptr::with_exposed_provenance_mut(self.at), self.len) };
+                #[cfg(unix)]
+                unsafe {
+                    libc::munmap(std::ptr::with_exposed_provenance_mut(self.at), self.len)
+                };
                 self.freed.store(true, Ordering::Relaxed);
             }
         }

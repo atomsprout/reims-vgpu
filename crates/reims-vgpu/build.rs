@@ -6,7 +6,8 @@
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rustc-check-cfg=cfg(vulkan_platform)");
-    let linux = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "linux");
+    let linux =
+        std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "linux" || os == "windows");
     if linux || std::env::var_os("CARGO_FEATURE_VULKAN").is_some() {
         println!("cargo::rustc-cfg=vulkan_platform");
     }

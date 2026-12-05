@@ -573,6 +573,7 @@ dependencies = [
  "libc",
  "log",
  "parking_lot",
+ "windows-sys",
  "zerocopy",
 ]
 
@@ -619,6 +620,7 @@ dependencies = [
  "reims-vgpu",
  "reims-vgpu-core",
  "tikv-jemallocator",
+ "windows-sys",
 ]
 
 [[package]]
@@ -730,6 +732,7 @@ dependencies = [
  "reims-vgpu-metal",
  "serde_json",
  "sha2 0.10.9",
+ "windows-sys",
 ]
 
 [[package]]

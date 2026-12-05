@@ -18,7 +18,7 @@ use super::{Presented, Shown};
 use crate::display::no_catch;
 use crate::entry;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;

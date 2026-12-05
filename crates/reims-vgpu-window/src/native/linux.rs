@@ -8,7 +8,30 @@
 //! asks of it: what draws into the window ([`FrameSink`]), the window's opening, changes and end,
 //! posted to the UI thread, and the host's screens as SDL lists them.
 
+#[cfg(unix)]
 mod control;
+#[cfg(windows)]
+mod control {
+    use crate::decor::Atlas;
+    use std::sync::Arc;
+    /// What the UI thread is asked to do, the atlas read.
+    pub(crate) enum Control {
+        /// Show the bar with these buttons.
+        Toolbar {
+            /// Their images.
+            atlas: Arc<Atlas>,
+            /// Their ids, in the atlas's order.
+            ids: Vec<String>,
+        },
+        /// Hide the bar.
+        ToolbarOff,
+        /// Turn the image.
+        Rotate(crate::decor::Rotation),
+    }
+
+    pub(crate) fn start() {}
+    pub(crate) fn send(_: String) {}
+}
 mod input;
 mod keymap;
 mod render;
