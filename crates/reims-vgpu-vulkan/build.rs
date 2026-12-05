@@ -219,6 +219,13 @@ fn digest(step: &Step) -> Result<String, String> {
     hash.update(step.commands.as_bytes());
     for source in &step.sources {
         let bytes = std::fs::read(source).map_err(|e| format!("{}: {e}", source.display()))?;
+        // Git's Windows checkout may use CRLF. Hash the LF source a Mac compiled, retaining
+        // the same fingerprint check for every other source byte and every compile command.
+        #[cfg(windows)]
+        let bytes = String::from_utf8(bytes)
+            .map_err(|e| format!("{}: {e}", source.display()))?
+            .replace("\r\n", "\n")
+            .into_bytes();
         let name = source
             .file_name()
             .map(|n| n.as_encoded_bytes())
