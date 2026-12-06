@@ -185,6 +185,11 @@ fn start_video() -> bool {
     // SAFETY: SDL's video runs.
     let kind = unsafe { SDL_RegisterEvents(1) };
     WAKE.store(kind, Ordering::Release);
+    #[cfg(windows)]
+    // SAFETY: SDL's video runs on this thread.
+    unsafe {
+        SDL_SetEventEnabled(SDL_EVENT_DROP_FILE.0, true);
+    }
     // SAFETY: SDL's video runs; the driver's name is a string SDL keeps.
     let driver = unsafe {
         let name = SDL_GetCurrentVideoDriver();
@@ -255,6 +260,27 @@ fn run_jobs() {
 fn dispatch(event: &SDL_Event) {
     // SAFETY: every event starts with its type.
     let kind = unsafe { event.r#type };
+    #[cfg(windows)]
+    if kind == SDL_EVENT_DROP_FILE.0 {
+        // SAFETY: the event type selects `drop`; SDL3 owns its data until the next poll.
+        let data = unsafe { event.drop.data };
+        if !data.is_null() {
+            if let Some(path) = std::env::var_os("VPHONE_DROP_FILE").filter(|p| !p.is_empty()) {
+                // SAFETY: SDL supplies a NUL-terminated UTF-8 path for a file drop.
+                let bytes = unsafe { CStr::from_ptr(data) }.to_bytes();
+                let mut temp = path.clone();
+                temp.push(".tmp");
+                // On Windows rename replaces an existing destination with MoveFileExW.
+                if let Err(error) = std::fs::write(&temp, bytes)
+                    .and_then(|()| std::fs::rename(&temp, &path))
+                {
+                    let _ = std::fs::remove_file(&temp);
+                    log::warn!(target: "reims_vgpu_window", "file drop was not saved: {error}");
+                }
+            }
+        }
+        return;
+    }
     if kind == WAKE.load(Ordering::Relaxed) {
         return;
     }

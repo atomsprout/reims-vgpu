@@ -25,6 +25,7 @@ them; its `manual` checks are on a Linux host's guest boot.
 | `resolution=2560x1600`, `resolution=2560x1600@200`, `resolution=host` | the guest's mode, and the density it is told (QEMU's apple-gfx property; 1920x1080 at 1× by default) |
 | `REIMS_VGPU_WINDOW_IMPL=sdl` | macOS, built with the `macos-sdl` feature (on by default): SDL3's window in place of AppKit's ("On macOS through SDL3" below) |
 | `REIMS_VGPU_WINDOW_CONTROL=<path>` | Linux: a control socket at that path, which turns the windows' images and shows a button bar beside them ("A control socket" under "On Linux"); unset, no socket, and the windows are as below |
+| `VPHONE_DROP_FILE=<path>` | Windows: a file dropped on the SDL3 window writes its UTF-8 path to this file through a temporary file and replacement rename; the vphone shell consumes it. `manual` |
 
 Unset or unparsable values give the defaults below.
 `test: env::unset_or_unparsable_values_are_the_defaults`,
