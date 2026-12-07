@@ -48,6 +48,8 @@ pub mod config;
 pub mod control;
 pub mod decor;
 pub mod env;
+#[cfg(any(target_os = "linux", windows, test))]
+mod game_input;
 pub mod geometry;
 pub mod handle;
 pub mod keymap;
@@ -65,8 +67,8 @@ mod sdl;
 
 pub use config::{
     BUTTON_EXTRA, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_SIDE, CloseFn, KeyFn,
-    MomentumPhase, PointerFn, ScrollEvent, ScrollFn, ScrollPhase, WheelFn, WindowCallbacks,
-    WindowConfig,
+    MomentumPhase, PointerFn, ScrollEvent, ScrollFn, ScrollPhase, TouchFn, WheelFn,
+    WindowCallbacks, WindowConfig,
 };
 pub use decor::{Atlas, BarDraw, BarLayout, Decoration, Rotation};
 pub use handle::{DrawnCursor, FrameSink, Glyph, PixelRect, Window};

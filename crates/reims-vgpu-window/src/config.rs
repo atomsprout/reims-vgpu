@@ -21,6 +21,10 @@ pub const BUTTON_SIDE: u32 = 1 << 3;
 /// The second side button (the host's fifth, "forward").
 pub const BUTTON_EXTRA: u32 = 1 << 4;
 
+/// `(slot, x, y, width, height, down)`: contact 0..3 in guest pixels.
+/// Down begins or moves a contact; false lifts it.
+pub type TouchFn = Arc<dyn Fn(u8, u16, u16, u16, u16, bool) + Send + Sync>;
+
 /// `(x, y, width, height, buttons)`: the pointer is at `(x, y)` in the guest's pixels, in a
 /// mode `width` by `height`, with the `BUTTON_*` bits of the buttons held. `x` is below `width`
 /// and `y` below `height`: a pointer outside the image holds at its nearest edge.
@@ -102,6 +106,8 @@ pub struct WindowCallbacks {
     /// The wheel or a trackpad scrolled, smoothly and as notches. With it, scrolling comes here
     /// and not to `wheel`.
     pub scroll: Option<ScrollFn>,
+    /// A contact began, moved or ended. Absent, extra fingers go nowhere.
+    pub touch: Option<TouchFn>,
 }
 
 impl std::fmt::Debug for WindowCallbacks {
@@ -112,6 +118,7 @@ impl std::fmt::Debug for WindowCallbacks {
             .field("key", &self.key.is_some())
             .field("close", &self.close.is_some())
             .field("scroll", &self.scroll.is_some())
+            .field("touch", &self.touch.is_some())
             .finish()
     }
 }

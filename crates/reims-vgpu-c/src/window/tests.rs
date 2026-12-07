@@ -18,6 +18,17 @@ unsafe extern "C-unwind" fn t_pointer(ctx: *mut c_void, x: u16, y: u16, w: u16, 
 unsafe extern "C-unwind" fn t_wheel(ctx: *mut c_void, dy: i32, dx: i32) {
     Rec::push(ctx, format!("wheel {dy},{dx}"));
 }
+unsafe extern "C-unwind" fn t_touch(
+    ctx: *mut c_void,
+    slot: u8,
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+    down: bool,
+) {
+    Rec::push(ctx, format!("touch {slot} {x},{y} in {w}x{h} {down}"));
+}
 unsafe extern "C-unwind" fn t_key(ctx: *mut c_void, usage: u16, down: bool) {
     Rec::push(ctx, format!("key {usage:#x} {down}"));
 }
@@ -53,6 +64,36 @@ fn window_table(rec: &Arc<Rec>) -> RvgWindowCallbacks {
         key: Some(t_key),
         close: Some(t_close),
         scroll: Some(t_scroll),
+        touch: None,
+    }
+}
+
+/// The optional tail callback forwards all coordinates; older tables cannot expose its bytes.
+#[test]
+fn touch_callback_is_optional_and_size_versioned() {
+    let rec = Rec::new();
+    let mut c = RvgWindowCallbacks {
+        touch: Some(t_touch),
+        ..window_table(&rec)
+    };
+    let t = Table::new(c.ctx, None);
+    let callbacks = window_callbacks(&t, &c);
+    let touch = callbacks.touch.unwrap();
+    touch(3, 10, 20, 640, 480, true);
+    touch(3, 10, 20, 640, 480, false);
+    assert_eq!(
+        rec.lines(),
+        [
+            "touch 3 10,20 in 640x480 true",
+            "touch 3 10,20 in 640x480 false"
+        ]
+    );
+    for size in [56, 64] {
+        c.struct_size = size;
+        // SAFETY: a live table with at least `size` readable bytes.
+        let older = unsafe { sized::read(&raw const c) }.unwrap().unwrap();
+        assert!(older.touch.is_none());
+        assert!(older.pointer.is_some());
     }
 }
 
@@ -300,7 +341,8 @@ fn scroll_phases_are_their_constants() {
 fn a_first_version_window_callbacks_is_56_bytes_and_has_no_scroll() {
     assert_eq!(<RvgWindowCallbacks as HostStruct>::V1_SIZE, 56);
     assert_eq!(std::mem::offset_of!(RvgWindowCallbacks, scroll), 56);
-    assert_eq!(size_of::<RvgWindowCallbacks>(), 64);
+    assert_eq!(size_of::<RvgWindowCallbacks>(), 72);
+    assert_eq!(std::mem::offset_of!(RvgWindowCallbacks, touch), 64);
     let rec = Rec::new();
     // A v1 table, followed in memory by a scroll callback it does not have.
     let mut c = window_table(&rec);
@@ -311,7 +353,7 @@ fn a_first_version_window_callbacks_is_56_bytes_and_has_no_scroll() {
     c.struct_size = 64;
     // SAFETY: as above.
     let read = unsafe { sized::read(&raw const c) }.unwrap().unwrap();
-    assert!(read.scroll.is_some());
+    assert!(read.scroll.is_some() && read.touch.is_none());
     c.struct_size = 55;
     // SAFETY: as above.
     assert_eq!(

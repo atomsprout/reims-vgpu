@@ -753,6 +753,17 @@ typedef struct {
 // `wheel`.
 typedef void (*RvgWindowScrollFn)(void *ctx, const RvgWindowScroll *scroll);
 
+// `touch(ctx, slot, x, y, width, height, down)`: contact 0..3 in guest pixels.
+// Down begins or moves a contact; false lifts it. Thread and calls: as RvgWindowPointerFn.
+// Optional, appended after scroll; older tables receive only the plain pointer.
+typedef void (*RvgWindowTouchFn)(void *ctx,
+                                 uint8_t slot,
+                                 uint16_t x,
+                                 uint16_t y,
+                                 uint16_t width,
+                                 uint16_t height,
+                                 bool down);
+
 // A window's callbacks.
 typedef struct {
   // sizeof(RvgWindowCallbacks) as the host was compiled.
@@ -766,6 +777,7 @@ typedef struct {
   RvgWindowKeyFn key;
   RvgWindowCloseFn close;
   RvgWindowScrollFn scroll;
+  RvgWindowTouchFn touch;
 } RvgWindowCallbacks;
 
 // A display's window (RvgDisplayConfig's `window`).

@@ -97,6 +97,13 @@ pub(crate) enum ToHost {
         /// The `BUTTON_*` bits held.
         buttons: u32,
     },
+    /// A contact in guest pixels.
+    Touch {
+        slot: u8,
+        at: (u16, u16),
+        mode: (u16, u16),
+        down: bool,
+    },
     /// `wheel(dy, dx)` or, where the host takes it, `scroll(event)`.
     Wheel {
         /// Notches up, then left.
@@ -153,6 +160,18 @@ fn fixed(points: f64) -> i32 {
 pub(crate) struct Input {
     /// The keys the guest was told are down.
     keys: KeyState,
+    /// Profiles, pinch and real touch share extra slots.
+    game: crate::game_input::GameInput,
+    /// Last guest coordinates, retained for a lift even after the mode is lost.
+    contacts: [Option<((u16, u16), (u16, u16))>; 4],
+    /// The latest layout, for keys and UI ticks.
+    at: At,
+    /// The two physical Ctrl keys, even when mapped.
+    ctrl: [bool; 2],
+    /// A pinch starts only with Ctrl held on the initial press.
+    pinch: bool,
+    /// Latest analog state, so a keyboard edge can be applied immediately.
+    axes: [(f64, f64); 2],
     /// Who gets the keyboard.
     capture: Capture,
     /// The `BUTTON_*` bits of the buttons the guest was told are down.
@@ -161,6 +180,8 @@ pub(crate) struct Input {
     last: Option<ToHost>,
     /// Whether the window has the keyboard.
     focused: bool,
+    /// Hidden, minimized or suspended windows cannot start mapped contacts.
+    hidden: bool,
     /// When the window last gained the keyboard, on SDL's event clock.
     focused_at: Option<u64>,
     /// What to send, in order, since [`send`] last took it.
@@ -171,6 +192,158 @@ pub(crate) struct Input {
 }
 
 impl Input {
+    /// A lost window lifts input; showing it does not invent a keyboard focus event.
+    pub(crate) fn hidden(&mut self, hidden: bool) {
+        self.hidden = hidden;
+        if hidden {
+            self.lift_game();
+            self.lift_keys();
+            self.lift_buttons();
+        }
+    }
+
+    /// Takes a new layout without changing contacts already held.
+    pub(crate) fn layout(&mut self, at: At) {
+        if guest_mode(&at).is_none() {
+            self.lift_game();
+        }
+        self.at = at;
+    }
+
+    /// Lifts contacts and guest keys before switching profiles.
+    pub(crate) fn profile(&mut self, profile: Option<crate::game_input::Profile>) {
+        self.lift_game();
+        self.lift_buttons();
+        self.lift_keys();
+        self.game.profile = profile;
+    }
+
+    /// Converts a shown percentage to a guest contact; releases use the last sent pixel.
+    fn contacts(&mut self, contacts: Vec<crate::game_input::Contact>) {
+        for c in contacts {
+            let saved = &mut self.contacts[usize::from(c.slot)];
+            if c.down {
+                let Some(mode) = guest_mode(&self.at) else {
+                    continue;
+                };
+                let shown = self.at.rotation.shown(mode);
+                let pixel = (
+                    (c.x * f64::from(shown.0) / 100.0).clamp(0.0, f64::from(shown.0 - 1)) as u16,
+                    (c.y * f64::from(shown.1) / 100.0).clamp(0.0, f64::from(shown.1 - 1)) as u16,
+                );
+                let at = self.at.rotation.guest_pixel(pixel, mode);
+                *saved = Some((at, mode));
+                self.out.push(ToHost::Touch {
+                    slot: c.slot,
+                    at,
+                    mode,
+                    down: true,
+                });
+            } else if let Some((at, mode)) = saved.take() {
+                self.out.push(ToHost::Touch {
+                    slot: c.slot,
+                    at,
+                    mode,
+                    down: false,
+                });
+            }
+        }
+    }
+
+    /// All extra fingers up, including a pinch and real touch; the profile stays loaded.
+    pub(crate) fn lift_game(&mut self) {
+        let contacts = self.game.reset();
+        self.contacts(contacts);
+        self.game.mouse_down = self.buttons & BUTTON_LEFT != 0;
+        self.pinch = false;
+        self.ctrl = [false; 2];
+        self.axes = [(0.0, 0.0); 2];
+    }
+
+    /// Changes a mapped gamepad button on the UI thread.
+    pub(crate) fn pad_button(&mut self, button: u8, down: bool) {
+        if self.focused
+            && !self.hidden
+            && self
+                .game
+                .held(crate::game_input::Control::Button(button), down)
+        {
+            self.tick(self.axes, 0.0);
+        }
+    }
+
+    /// Advances analog sticks and key mappings only while the window has focus.
+    pub(crate) fn tick(&mut self, axes: [(f64, f64); 2], dt: f64) {
+        self.axes = axes;
+        if !self.focused || self.hidden {
+            return;
+        }
+        let Some(mode) = guest_mode(&self.at) else {
+            return;
+        };
+        let shown = self.at.rotation.shown(mode);
+        let contacts = self
+            .game
+            .update(axes, f64::from(shown.0) / f64::from(shown.1), dt);
+        self.contacts(contacts);
+    }
+
+    /// Real touch uses its stable device and finger IDs, with window points as SDL reports.
+    pub(crate) fn touch(
+        &mut self,
+        device: u64,
+        finger: u64,
+        point: (f64, f64),
+        down: bool,
+        begin: bool,
+    ) {
+        if !self.focused || self.hidden {
+            return;
+        }
+        let owner = crate::game_input::Owner::Touch(device, finger);
+        if !down {
+            let contacts = self.game.contact(owner, None);
+            self.contacts(contacts);
+            return;
+        }
+        if guest_mode(&self.at).is_none() || (!begin && !self.game.owns(owner)) {
+            return;
+        }
+        let image = self.at.image;
+        if begin && !geometry::contains(image, point) {
+            return;
+        }
+        if image.width <= 0.0 || image.height <= 0.0 {
+            return;
+        }
+        let point = down.then_some((
+            (point.0 - image.x) / image.width * 100.0,
+            (point.1 - image.y) / image.height * 100.0,
+        ));
+        let contacts = self
+            .game
+            .contact(crate::game_input::Owner::Touch(device, finger), point);
+        self.contacts(contacts);
+    }
+
+    /// Mirrors the mouse about the shown image's centre while a pinch is active.
+    fn pinch_at(&mut self, at: &At) {
+        if !self.pinch {
+            return;
+        }
+        let point = at
+            .point
+            .filter(|_| at.image.width > 0.0 && at.image.height > 0.0)
+            .map(|p| {
+                (
+                    100.0 - (p.0 - at.image.x) / at.image.width * 100.0,
+                    100.0 - (p.1 - at.image.y) / at.image.height * 100.0,
+                )
+            });
+        let contacts = self.game.contact(crate::game_input::Owner::Pinch, point);
+        self.contacts(contacts);
+    }
+
     /// Nothing held, nothing captured, no keyboard.
     pub(crate) fn new() -> Input {
         Input {
@@ -223,6 +396,8 @@ impl Input {
 
     /// The pointer moved.
     pub(crate) fn moved(&mut self, at: &At) {
+        self.at = *at;
+        self.pinch_at(at);
         if let (Some(point), Some(mode)) = (at.point, guest_mode(at)) {
             self.pointer(point, at, mode, false);
         }
@@ -233,7 +408,11 @@ impl Input {
         let (Some(point), Some(mode)) = (at.point, guest_mode(at)) else {
             return Reaction::default();
         };
-        if bit == 0 || !geometry::contains(at.image, point) {
+        if self.hidden
+            || bit == 0
+            || (bit == BUTTON_LEFT && self.game.touch_at_zero())
+            || !geometry::contains(at.image, point)
+        {
             return Reaction::default();
         }
         let focusing = !self.focused
@@ -251,8 +430,14 @@ impl Input {
         } else {
             self.capture.click_in_image(!focusing).forward
         };
+        self.at = *at;
         if forward {
+            if bit == BUTTON_LEFT && self.ctrl.iter().any(|c| *c) {
+                self.pinch = true;
+                self.pinch_at(at);
+            }
             self.buttons |= bit;
+            self.game.mouse_down = self.buttons & BUTTON_LEFT != 0;
             self.pointer(point, at, mode, true);
         }
         Reaction {
@@ -262,10 +447,17 @@ impl Input {
 
     /// Button `bit` went up: sent where the guest was told it is down, wherever the pointer is.
     pub(crate) fn button_up(&mut self, bit: u32, at: &At) {
+        self.at = *at;
+        if bit == BUTTON_LEFT && self.pinch {
+            let contacts = self.game.contact(crate::game_input::Owner::Pinch, None);
+            self.contacts(contacts);
+            self.pinch = false;
+        }
         if self.buttons & bit == 0 {
             return;
         }
         self.buttons &= !bit;
+        self.game.mouse_down = self.buttons & BUTTON_LEFT != 0;
         if let (Some(point), Some(mode)) = (at.point, guest_mode(at)) {
             self.pointer(point, at, mode, true);
         }
@@ -298,7 +490,17 @@ impl Input {
 
     /// A key, `usage`, went down (`down`) or up; `repeat` for the host's repeat of a held key.
     pub(crate) fn key(&mut self, usage: u16, down: bool, repeat: bool) -> Reaction {
-        if !self.focused {
+        if !self.focused || self.hidden {
+            return Reaction::default();
+        }
+        if usage == 224 || usage == 228 {
+            self.ctrl[usize::from(usage == 228)] = down;
+        }
+        if self.game.profile.as_ref().is_some_and(|p| p.maps(usage)) {
+            if !repeat {
+                self.game.held(crate::game_input::Control::Key(usage), down);
+                self.tick(self.axes, 0.0);
+            }
             return Reaction::default();
         }
         if !down {
@@ -325,6 +527,7 @@ impl Input {
     /// The window lost the keyboard: every key and button held is lifted, and capture released.
     pub(crate) fn focus_lost(&mut self) -> Reaction {
         self.focused = false;
+        self.lift_game();
         self.lift_keys();
         self.lift_buttons();
         Reaction {
@@ -334,6 +537,7 @@ impl Input {
 
     /// Releases capture, lifting every key held.
     pub(crate) fn release_capture(&mut self) -> Reaction {
+        self.lift_game();
         self.lift_keys();
         Reaction {
             capture_changed: self.capture.release(),
@@ -342,6 +546,8 @@ impl Input {
 
     /// The window is closing: every key and button held is lifted.
     pub(crate) fn closing(&mut self) {
+        self.focused = false;
+        self.lift_game();
         self.lift_keys();
         self.lift_buttons();
         self.capture.release();
@@ -359,6 +565,7 @@ impl Input {
             return;
         }
         self.buttons = 0;
+        self.game.mouse_down = false;
         if let Some(ToHost::Pointer { at, mode, .. }) = self.last {
             let event = ToHost::Pointer {
                 at,
@@ -375,6 +582,16 @@ impl Input {
 /// gives it, else notches to `wheel`.
 pub(crate) fn send(callbacks: &WindowCallbacks, event: ToHost) {
     match event {
+        ToHost::Touch {
+            slot,
+            at,
+            mode,
+            down,
+        } => {
+            if let Some(f) = &callbacks.touch {
+                f(slot, at.0, at.1, mode.0, mode.1, down);
+            }
+        }
         ToHost::Pointer { at, mode, buttons } => {
             if let Some(f) = &callbacks.pointer {
                 f(at.0, at.1, mode.0, mode.1, buttons);
@@ -405,6 +622,160 @@ pub(crate) fn send(callbacks: &WindowCallbacks, event: ToHost) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Mapping consumes both edges, preserves fast taps, and leaves other keys alone.
+    #[test]
+    fn mapping_consumes_only_bound_keys_and_preserves_edges() {
+        let mut input = focused();
+        input.layout(at((0.0, 0.0)));
+        input.profile(Some(
+            crate::game_input::Profile::parse("tap space 85 80").unwrap(),
+        ));
+        input.key(44, true, false);
+        input.key(44, true, true);
+        input.key(44, false, false);
+        input.key(4, true, false);
+        assert_eq!(
+            input.take(),
+            vec![
+                ToHost::Touch {
+                    slot: 1,
+                    at: (170, 80),
+                    mode: (200, 100),
+                    down: true
+                },
+                ToHost::Touch {
+                    slot: 1,
+                    at: (170, 80),
+                    mode: (200, 100),
+                    down: false
+                },
+                ToHost::Key(KeyEvent::down(4)),
+            ]
+        );
+        input.profile(None);
+        input.take();
+        input.key(44, true, false);
+        assert_eq!(input.take(), vec![ToHost::Key(KeyEvent::down(44))]);
+    }
+
+    /// Shown percentages are turned back, and a focus loss lifts at the saved guest pixel.
+    #[test]
+    fn mapped_contacts_rotate_and_focus_loss_lifts_them() {
+        let mut input = focused();
+        let mut context = at((0.0, 0.0));
+        context.rotation = Rotation::Quarter;
+        input.layout(context);
+        input.profile(Some(
+            crate::game_input::Profile::parse("tap space 25 75").unwrap(),
+        ));
+        input.key(44, true, false);
+        let events = input.take();
+        let shown = (25, 150);
+        let guest = Rotation::Quarter.guest_pixel(shown, (200, 100));
+        assert_eq!(
+            events,
+            vec![ToHost::Touch {
+                slot: 1,
+                at: guest,
+                mode: (200, 100),
+                down: true
+            }]
+        );
+        input.at.guest = None;
+        input.focus_lost();
+        assert_eq!(
+            input.take(),
+            vec![ToHost::Touch {
+                slot: 1,
+                at: guest,
+                mode: (200, 100),
+                down: false
+            }]
+        );
+        input.key(44, true, false);
+        assert!(input.take().is_empty());
+    }
+
+    /// Ctrl on the initial left press mirrors about the image; lifting Ctrl alone keeps the
+    /// pinch until the mouse lifts, so Ctrl+letter shortcuts never begin one.
+    #[test]
+    fn ctrl_drag_mirrors_and_lifts_both_fingers() {
+        let mut input = focused();
+        input.key(224, true, false);
+        input.take();
+        input.button_down(BUTTON_LEFT, 1_000_000_000, &at((20.0, 10.0)));
+        assert_eq!(
+            input.take(),
+            vec![
+                ToHost::Touch {
+                    slot: 1,
+                    at: (160, 80),
+                    mode: (200, 100),
+                    down: true
+                },
+                pointer(40, 20, BUTTON_LEFT),
+            ]
+        );
+        input.key(224, false, false);
+        input.take();
+        input.button_up(BUTTON_LEFT, &at((20.0, 10.0)));
+        assert_eq!(
+            input.take(),
+            vec![
+                ToHost::Touch {
+                    slot: 1,
+                    at: (160, 80),
+                    mode: (200, 100),
+                    down: false
+                },
+                pointer(40, 20, 0),
+            ]
+        );
+    }
+
+    /// Replacement profiles lift contacts, and real-touch motion cannot revive one after loss.
+    #[test]
+    fn profile_changes_and_real_touch_loss_leave_nothing_down() {
+        let mut input = focused();
+        input.layout(at((0.0, 0.0)));
+        for i in 0..4 {
+            input.touch(1, i, (10.0, 10.0), true, true);
+        }
+        let downs = input.take();
+        assert_eq!(downs.len(), 4);
+        input.profile(None);
+        let ups = input.take();
+        assert_eq!(ups.len(), 4);
+        assert!(
+            ups.iter()
+                .all(|e| matches!(e, ToHost::Touch { down: false, .. }))
+        );
+        input.touch(1, 0, (20.0, 20.0), true, false);
+        assert!(input.take().is_empty());
+    }
+
+    /// A hidden window cannot re-activate a held gamepad; showing it preserves real focus.
+    #[test]
+    fn hidden_windows_lift_and_stop_mapping() {
+        let mut input = focused();
+        input.layout(at((0.0, 0.0)));
+        input.profile(Some(
+            crate::game_input::Profile::parse("tap pad:a 50 50").unwrap(),
+        ));
+        input.pad_button(0, true);
+        assert!(matches!(input.take()[0], ToHost::Touch { down: true, .. }));
+        input.hidden(true);
+        assert!(matches!(input.take()[0], ToHost::Touch { down: false, .. }));
+        input.pad_button(0, true);
+        input.tick([(0.0, 0.0); 2], 0.016);
+        assert!(input.take().is_empty());
+        input.hidden(false);
+        input.pad_button(0, true);
+        assert!(matches!(input.take()[0], ToHost::Touch { down: true, .. }));
+        input.closing();
+        assert!(matches!(input.take()[0], ToHost::Touch { down: false, .. }));
+    }
 
     /// A 100×50 image at the window's origin, a 200×100 guest mode, the pointer at `point`.
     fn at(point: (f64, f64)) -> At {

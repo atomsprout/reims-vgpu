@@ -157,7 +157,8 @@ pub(crate) fn open(window: &Arc<Window>) {
             window: Arc::clone(window),
             sdl: opened.sdl,
             sdl_id,
-            follows_guest: !borderless && !window.keeps_its_size(),
+            // The Windows phone shell owns the embedded window size through SetWindowPos.
+            follows_guest: !cfg!(windows) && !borderless && !window.keeps_its_size(),
             asked: opened.asked,
             layout: Layout::default(),
             density: 1.0,
@@ -305,6 +306,11 @@ pub(crate) fn event(event: &SDL_Event) {
             event.button.windowID.0
         },
         k if k == SDL_EVENT_MOUSE_WHEEL.0 => unsafe { event.wheel.windowID.0 },
+        k if k == SDL_EVENT_FINGER_DOWN.0
+            || k == SDL_EVENT_FINGER_MOTION.0
+            || k == SDL_EVENT_FINGER_UP.0
+            || k == SDL_EVENT_FINGER_CANCELED.0 =>
+        unsafe { event.tfinger.windowID.0 },
         _ => return,
     };
     let Some(id) = window_of(sdl_id) else {
@@ -353,6 +359,8 @@ impl Shell {
             }
             k if shows(k).is_some() => {
                 self.shown = settled(self.shown, k);
+                #[cfg(any(target_os = "linux", windows))]
+                self.input.hidden(shows(k) == Some(false));
                 false
             }
             k if k == SDL_EVENT_WINDOW_CLOSE_REQUESTED.0 => {

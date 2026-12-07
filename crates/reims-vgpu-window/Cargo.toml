@@ -17,7 +17,7 @@ ash.workspace = true
 # Vulkan crate's threads.
 [target.'cfg(any(target_os = "linux", windows))'.dependencies]
 reims-vgpu-vulkan.workspace = true
-sdl3-sys.workspace = true
+sdl3-sys = { workspace = true, features = ["sdl-joystick", "sdl-hidapi"] }
 
 [features]
 default = ["macos-sdl"]

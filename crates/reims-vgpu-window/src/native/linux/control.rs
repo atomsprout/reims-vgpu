@@ -1,7 +1,7 @@
-//! The windows' control socket on Linux: with `REIMS_VGPU_WINDOW_CONTROL=<path>` set, a Unix
-//! stream socket at that path, which a client (vphone-linux's) drives the windows through, in
-//! `crate::control`'s protocol. Unset, nothing here runs: no socket, no thread, and the windows
-//! are as they are without it.
+//! The windows' control listener: Linux uses a Unix socket at
+//! `REIMS_VGPU_WINDOW_CONTROL=<path>`; Windows uses numeric loopback TCP at
+//! `REIMS_VGPU_WINDOW_CONTROL=tcp:127.0.0.1:<port>`. Both use `crate::control`'s line
+//! protocol. Unset, there is no socket or control thread.
 //!
 //! **Threads.** The socket is bound at the first window's opening ([`start`]), a stale file at
 //! the path removed first, and served on threads of its own, so neither the UI thread nor a
@@ -15,7 +15,10 @@
 //! is connected or the client is gone.
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(windows)]
+use std::net::{TcpListener as Listener, TcpStream as Stream};
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener as Listener, UnixStream as Stream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, OnceLock};
@@ -46,6 +49,8 @@ pub(crate) enum Control {
     ToolbarOff,
     /// Turn the image.
     Rotate(crate::decor::Rotation),
+    /// A parsed profile, or mapping off.
+    Keymap(Option<crate::game_input::Profile>),
 }
 
 /// The socket, once served.
@@ -76,9 +81,7 @@ pub(crate) fn send(line: String) {
 
 /// Binds the socket at `path` and starts its threads.
 fn serve(path: PathBuf) -> Option<Served> {
-    // A file left by an earlier run: a socket bound there again would be refused.
-    let _ = std::fs::remove_file(&path);
-    let listener = match UnixListener::bind(&path) {
+    let listener = match bind(&path) {
         Ok(listener) => listener,
         Err(e) => {
             log::warn!(
@@ -94,7 +97,7 @@ fn serve(path: PathBuf) -> Option<Served> {
         "the windows take requests on {}",
         path.display()
     );
-    let client: Arc<Mutex<Option<UnixStream>>> = Arc::default();
+    let client: Arc<Mutex<Option<Stream>>> = Arc::default();
     let (out, lines) = mpsc::channel::<String>();
     let writer_client = Arc::clone(&client);
     spawn_named(
@@ -126,8 +129,32 @@ fn serve(path: PathBuf) -> Option<Served> {
     })
 }
 
+/// Binds only a numeric loopback endpoint on Windows; Unix keeps its existing path transport.
+fn bind(path: &Path) -> std::io::Result<Listener> {
+    #[cfg(unix)]
+    {
+        let _ = std::fs::remove_file(path);
+        Listener::bind(path)
+    }
+    #[cfg(windows)]
+    {
+        let address = path
+            .to_str()
+            .and_then(|s| s.strip_prefix("tcp:"))
+            .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
+            .filter(|a| a.ip().is_loopback())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "expected tcp:<numeric loopback address>:<port>",
+                )
+            })?;
+        Listener::bind(address)
+    }
+}
+
 /// Accepts each client in turn: the one before is shut down, and the new one read.
-fn accept(listener: &UnixListener, client: &Mutex<Option<UnixStream>>) {
+fn accept(listener: &Listener, client: &Mutex<Option<Stream>>) {
     for stream in listener.incoming() {
         let stream = match stream {
             Ok(stream) => stream,
@@ -154,7 +181,7 @@ fn accept(listener: &UnixListener, client: &Mutex<Option<UnixStream>>) {
 }
 
 /// Reads a client's lines until it is gone, posting each request to the UI thread.
-fn read(stream: UnixStream) {
+fn read(stream: Stream) {
     for line in BufReader::new(stream).lines() {
         let Ok(line) = line else {
             break;
@@ -165,10 +192,11 @@ fn read(stream: UnixStream) {
         let request = control::parse(&line).and_then(prepare);
         match request {
             Ok(request) => super::ui::post(move || super::sdl::control(request)),
-            Err(why) => log::warn!(
-                target: "reims_vgpu_window",
-                "control socket: {line:?} refused: {why}"
-            ),
+            Err(why) => {
+                let reply = format!("error {}\n", why.replace(['\r', '\n'], " "));
+                super::ui::post(move || send(reply));
+                log::warn!(target: "reims_vgpu_window", "control request refused: {why}");
+            }
         }
     }
 }
@@ -187,6 +215,13 @@ fn prepare(request: Request) -> Result<Control, String> {
         }
         Request::ToolbarOff => Control::ToolbarOff,
         Request::Rotate(rotation) => Control::Rotate(rotation),
+        Request::Keymap(path) => Control::Keymap(
+            path.map(|path| {
+                let text = std::fs::read_to_string(path).map_err(|e| format!("profile: {e}"))?;
+                crate::game_input::Profile::parse(&text)
+            })
+            .transpose()?,
+        ),
     })
 }
 

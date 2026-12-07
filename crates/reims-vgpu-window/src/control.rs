@@ -9,11 +9,17 @@
 //!   (`2 * button-px` by `n * button-px` pixels, [`crate::decor::Atlas`]); `toolbar off` hides
 //!   it. The path is the rest of the line but its last two words, so it may hold spaces.
 //! - `rotate <degrees>`: turn the guest's image 0, 90, 180 or 270 degrees clockwise.
+//!   The reply `shown <w> <h>` gives the rotated picture's guest pixel size.
+//! - `keymap <path>`: read a UTF-8 game input profile (the rest of the line is its path);
+//!   `keymap off` lifts its contacts and turns mapping off. Success replies `keymap on <n>`
+//!   or `keymap off`; failures reply `error <text>` and keep the previous profile.
 //!
 //! The windows tell it ([`button_line`]): `button <id>`, when a button of the bar is clicked (the
 //! pointer's button released over the button it was pressed on).
 //!
-//! A line that is none of these is logged and ignored.
+//! A line that is none of these is refused with `error <text>`. Windows listens only on
+//! numeric loopback addresses through `REIMS_VGPU_WINDOW_CONTROL=tcp:127.0.0.1:<port>`.
+//! Linux keeps its Unix socket path transport.
 
 use std::path::PathBuf;
 
@@ -35,6 +41,8 @@ pub enum Request {
     ToolbarOff,
     /// Turn the image.
     Rotate(Rotation),
+    /// Load a profile, or turn mapping off.
+    Keymap(Option<PathBuf>),
 }
 
 /// The request `line` makes, a newline or carriage return at its end ignored, or why it is
@@ -70,6 +78,8 @@ pub fn parse(line: &str) -> Result<Request, String> {
                 ids,
             })
         }
+        "keymap" if rest == "off" => Ok(Request::Keymap(None)),
+        "keymap" if !rest.is_empty() => Ok(Request::Keymap(Some(PathBuf::from(rest)))),
         "rotate" => rest
             .parse::<u32>()
             .ok()
@@ -88,6 +98,17 @@ pub fn button_line(id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A profile path is the rest of the line, including spaces; off is reserved.
+    #[test]
+    fn keymap_paths_and_off() {
+        assert_eq!(parse("keymap off\r\n"), Ok(Request::Keymap(None)));
+        assert_eq!(
+            parse("keymap profiles/my game.txt"),
+            Ok(Request::Keymap(Some(PathBuf::from("profiles/my game.txt"))))
+        );
+        assert!(parse("keymap").is_err());
+    }
 
     /// A toolbar request names the atlas, the button size and the ids; its path may hold
     /// spaces, and `toolbar off` hides the bar

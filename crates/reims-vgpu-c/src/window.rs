@@ -9,7 +9,7 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 use reims_vgpu::{
-    CloseFn, KeyFn, MomentumPhase, PointerFn, ScrollEvent, ScrollFn, ScrollPhase, WheelFn,
+    CloseFn, KeyFn, MomentumPhase, PointerFn, ScrollEvent, ScrollFn, ScrollPhase, TouchFn, WheelFn,
     WindowCallbacks, WindowConfig,
 };
 
@@ -59,6 +59,21 @@ pub type RvgWindowPointerFn = Option<
         width: u16,
         height: u16,
         buttons: u32,
+    ),
+>;
+
+/// `touch(ctx, slot, x, y, width, height, down)`: contact 0..3 in guest pixels.
+/// Down begins or moves a contact; false lifts it. Thread and calls: as RvgWindowPointerFn.
+/// Optional, appended after scroll; older tables receive only the plain pointer.
+pub type RvgWindowTouchFn = Option<
+    unsafe extern "C-unwind" fn(
+        ctx: *mut c_void,
+        slot: u8,
+        x: u16,
+        y: u16,
+        width: u16,
+        height: u16,
+        down: bool,
     ),
 >;
 
@@ -170,6 +185,7 @@ pub struct RvgWindowCallbacks {
     pub key: RvgWindowKeyFn,
     pub close: RvgWindowCloseFn,
     pub scroll: RvgWindowScrollFn,
+    pub touch: RvgWindowTouchFn,
 }
 
 // SAFETY: repr(C), a u32 first; a pointer and optional function pointers.
@@ -293,6 +309,16 @@ impl RvgWindowConfig {
 /// with the table's `ctx`.
 pub(crate) fn window_callbacks(t: &Arc<Table>, c: &RvgWindowCallbacks) -> WindowCallbacks {
     WindowCallbacks {
+        touch: c.touch.map(|f| {
+            let t = t.clone();
+            let c: TouchFn = Arc::new(move |slot, x, y, width, height, down| {
+                // SAFETY: the host's function over its ctx.
+                ffi::host_call("touch", || unsafe {
+                    f(t.ctx(), slot, x, y, width, height, down)
+                });
+            });
+            c
+        }),
         pointer: c.pointer.map(|f| {
             let t = t.clone();
             let c: PointerFn = Arc::new(move |x, y, width, height, buttons| {

@@ -235,7 +235,7 @@ fn run() {
         // SAFETY: an all-zero event is a valid one for SDL to fill.
         let mut event: SDL_Event = unsafe { std::mem::zeroed() };
         // SAFETY: SDL's video runs on this thread.
-        if unsafe { SDL_WaitEventTimeout(&mut event, WAIT_MS) } {
+        if unsafe { SDL_WaitEventTimeout(&mut event, super::gamepad::wait_ms(WAIT_MS)) } {
             dispatch(&event);
             // SAFETY: as above.
             while unsafe { SDL_PollEvent(&mut event) } {
@@ -243,6 +243,7 @@ fn run() {
             }
             crate::sdl::shell::batch_over();
         }
+        super::gamepad::tick();
     }
 }
 
@@ -271,8 +272,8 @@ fn dispatch(event: &SDL_Event) {
                 let mut temp = path.clone();
                 temp.push(".tmp");
                 // On Windows rename replaces an existing destination with MoveFileExW.
-                if let Err(error) = std::fs::write(&temp, bytes)
-                    .and_then(|()| std::fs::rename(&temp, &path))
+                if let Err(error) =
+                    std::fs::write(&temp, bytes).and_then(|()| std::fs::rename(&temp, &path))
                 {
                     let _ = std::fs::remove_file(&temp);
                     log::warn!(target: "reims_vgpu_window", "file drop was not saved: {error}");
@@ -288,6 +289,9 @@ fn dispatch(event: &SDL_Event) {
     if display.contains(&kind) {
         snapshot_screens();
         crate::sdl::shell::screens_changed();
+        return;
+    }
+    if super::gamepad::event(kind, event) {
         return;
     }
     crate::sdl::shell::event(event);

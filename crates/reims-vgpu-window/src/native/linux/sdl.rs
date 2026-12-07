@@ -97,6 +97,7 @@ struct Toolbar {
 struct Asked {
     rotation: Rotation,
     toolbar: Option<Toolbar>,
+    profile: Option<crate::game_input::Profile>,
 }
 
 thread_local! {
@@ -174,6 +175,11 @@ impl Decor {
 pub(crate) struct Input(input::Input);
 
 impl Input {
+    /// Window loss lifts contacts without inventing a keyboard focus change on occlusion.
+    pub(crate) fn hidden(&mut self, hidden: bool) {
+        self.0.hidden(hidden);
+    }
+
     /// The window is closing: every key and button held is lifted, and capture ends.
     pub(crate) fn closing(&mut self) {
         self.0.closing();
@@ -271,6 +277,8 @@ pub(crate) fn open(window: &Arc<Window>, borderless: bool, _taken: &[Frame]) -> 
     );
     let mode = window.mode().or(window.offered()).unwrap_or(DEFAULT_MODE);
     let decor = ASKED.with(|asked| Decor::of(&asked.borrow()));
+    let mut input = input::Input::new();
+    input.profile(ASKED.with(|asked| asked.borrow().profile.clone()));
     let size = windowed_size(display, mode, window.guest_scale(mode), &decor);
     let min = units_of(display).min_content();
     let title = c_string(window.title());
@@ -305,7 +313,7 @@ pub(crate) fn open(window: &Arc<Window>, borderless: bool, _taken: &[Frame]) -> 
     Some(Opened {
         sdl,
         asked: size,
-        input: Input(input::Input::new()),
+        input: Input(input),
         state: State { display, decor },
     })
 }
@@ -374,6 +382,8 @@ pub(crate) fn shown_mode(shell: &Shell) -> Option<(u16, u16)> {
 /// The image was laid out: the bar is laid out beside it, and the render thread told what to
 /// draw around it.
 pub(crate) fn laid_out(shell: &mut Shell) {
+    let context = at(shell, (0.0, 0.0));
+    shell.input.0.layout(context);
     let scale = bar_scale(shell, shell.density);
     let drawable = shell.layout.drawable;
     if let Some(bar) = &mut shell.os.decor.bar {
@@ -403,12 +413,21 @@ pub(crate) fn pointer_left(shell: &mut Shell) {
 /// What the control socket asked, on SDL's thread: every window takes it, and the windows that
 /// open later (the module doc).
 pub(crate) fn control(request: Control) {
+    let profile_change = matches!(&request, Control::Keymap(_));
+    let rotated = matches!(&request, Control::Rotate(_));
+    if let Control::Keymap(profile) = &request {
+        if let Err(why) = super::gamepad::profile(profile.as_ref()) {
+            control::send(format!("error {why}\n"));
+            return;
+        }
+    }
     let asked = ASKED.with(|asked| {
         let mut asked = asked.borrow_mut();
         match request {
             Control::Toolbar { atlas, ids } => asked.toolbar = Some(Toolbar { atlas, ids }),
             Control::ToolbarOff => asked.toolbar = None,
             Control::Rotate(rotation) => asked.rotation = rotation,
+            Control::Keymap(profile) => asked.profile = profile,
         }
         asked.clone()
     });
@@ -426,6 +445,12 @@ pub(crate) fn control(request: Control) {
             if shell.closed {
                 return;
             }
+            if profile_change {
+                shell.input.0.profile(asked.profile.clone());
+            } else if rotated {
+                shell.input.0.lift_game();
+            }
+            shell.flush();
             let before = shell.os.decor.rotation;
             let had_bar = shell.os.decor.bar_points();
             shell.os.decor = Decor::of(&asked);
@@ -433,6 +458,44 @@ pub(crate) fn control(request: Control) {
                 reshape(shell, before);
             }
             shell.relayout();
+            if rotated {
+                let mode = shell
+                    .window
+                    .mode()
+                    .or(shell.window.offered())
+                    .unwrap_or(DEFAULT_MODE);
+                let (w, h) = asked.rotation.shown(mode);
+                control::send(format!("shown {w} {h}\n"));
+            }
+        });
+    }
+    if profile_change {
+        control::send(asked.profile.as_ref().map_or_else(
+            || "keymap off\n".into(),
+            |p| format!("keymap on {}\n", p.len()),
+        ));
+    }
+}
+
+/// Sends a digital gamepad edge to focused windows immediately, including a fast tap.
+pub(crate) fn pad_edge(button: u8, down: bool) {
+    for id in shell::each_open(|s| (!s.closed).then_some(s.window.id())) {
+        shell::with_shell(id, |s| {
+            s.input.0.pad_button(button, down);
+            s.flush();
+        });
+    }
+}
+
+/// Polls mappings for focused windows, with SDL resources kept on the UI thread.
+pub(crate) fn game_tick(axes: [(f64, f64); 2], buttons: [bool; 15], dt: f64) {
+    for id in shell::each_open(|s| (!s.closed).then_some(s.window.id())) {
+        shell::with_shell(id, |s| {
+            for (i, down) in buttons.into_iter().enumerate() {
+                s.input.0.pad_button(i as u8, down);
+            }
+            s.input.0.tick(axes, dt);
+            s.flush();
         });
     }
 }
@@ -442,6 +505,11 @@ pub(crate) fn control(request: Control) {
 /// turn changed between upright and sideways, the bar's width added. Before the guest has a mode,
 /// as the window would open. A window maximized or in full screen keeps its size.
 fn reshape(shell: &mut Shell, before: Rotation) {
+    // Windows' embedding shell owns SetWindowPos. Report shown size and fit its next resize.
+    if cfg!(windows) {
+        shell.follows_guest = false;
+        return;
+    }
     // SAFETY: the window is SDL's, on this thread.
     let flags = unsafe { SDL_GetWindowFlags(shell.sdl) };
     if (flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED)).0 != 0 {
@@ -558,7 +626,44 @@ fn at(shell: &Shell, point: (f32, f32)) -> At {
 /// the window's input. Whether capture changed.
 pub(crate) fn input_event(shell: &mut Shell, kind: u32, event: &SDL_Event) -> bool {
     match kind {
+        k if k == SDL_EVENT_FINGER_DOWN.0
+            || k == SDL_EVENT_FINGER_MOTION.0
+            || k == SDL_EVENT_FINGER_UP.0
+            || k == SDL_EVENT_FINGER_CANCELED.0 =>
+        {
+            if !shell.window.callbacks().is_some_and(|c| c.touch.is_some()) {
+                return false;
+            }
+            // SAFETY: the discriminant names SDL_TouchFingerEvent.
+            let t = unsafe { event.tfinger };
+            if t.touchID == SDL_MOUSE_TOUCHID {
+                return false;
+            }
+            let down = k != SDL_EVENT_FINGER_UP.0 && k != SDL_EVENT_FINGER_CANCELED.0;
+            if !down {
+                shell
+                    .input
+                    .0
+                    .touch(t.touchID.0, t.fingerID.0, (0.0, 0.0), false, false);
+            } else if let Some(((w, h), _)) = metrics(shell) {
+                shell.input.0.touch(
+                    t.touchID.0,
+                    t.fingerID.0,
+                    (f64::from(t.x) * w, f64::from(t.y) * h),
+                    k != SDL_EVENT_FINGER_UP.0 && k != SDL_EVENT_FINGER_CANCELED.0,
+                    k == SDL_EVENT_FINGER_DOWN.0,
+                );
+            }
+            false
+        }
         k if k == SDL_EVENT_MOUSE_MOTION.0 => {
+            // SDL synthesizes mouse events for touch; the original contact is handled above.
+            // SAFETY: a motion event.
+            if unsafe { event.motion.which } == SDL_TOUCH_MOUSEID
+                && shell.window.callbacks().is_some_and(|c| c.touch.is_some())
+            {
+                return false;
+            }
             // SAFETY: a motion event.
             let point = unsafe { (event.motion.x, event.motion.y) };
             bar_hover(shell, point);
@@ -570,6 +675,11 @@ pub(crate) fn input_event(shell: &mut Shell, kind: u32, event: &SDL_Event) -> bo
         k if k == SDL_EVENT_MOUSE_BUTTON_DOWN.0 || k == SDL_EVENT_MOUSE_BUTTON_UP.0 => {
             // SAFETY: a button event.
             let b = unsafe { event.button };
+            if b.which == SDL_TOUCH_MOUSEID
+                && shell.window.callbacks().is_some_and(|c| c.touch.is_some())
+            {
+                return false;
+            }
             if bar_button(shell, b.button, b.down, (b.x, b.y)) {
                 return false;
             }
