@@ -45,7 +45,14 @@ mod raw;
 /// Where the zero region ends: every arm64 macOS executable, QEMU included, maps
 /// `__PAGEZERO` over `[0, 4 GiB)` (ld64's default `-pagezero_size`, `otool -l`), so an access below
 /// it faults. Name is ours: the "NULL or near-NULL" access.
+#[cfg(not(windows))]
 pub const ZERO_REGION_END: usize = 0x1_0000_0000;
+
+/// Where the zero region ends on Windows: 64 KiB, which Win64 leaves unmapped in every process.
+/// Above it the driver's mappings and the guest's memory may lie anywhere, below 4 GiB too
+/// (upstream steelbrain/reims-vgpu 98c50384e).
+#[cfg(windows)]
+pub const ZERO_REGION_END: usize = 0x1_0000;
 
 /// The address `base + off`, or the death `death` where the access would fault: the address is
 /// inside the zero region (a NULL base, or a NULL range address plus an offset), or `len` bytes
