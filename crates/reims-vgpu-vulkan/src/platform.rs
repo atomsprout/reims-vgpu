@@ -342,6 +342,20 @@ pub(crate) fn device_options() -> &'static rt::DeviceOptions {
         let mut options = rt::DeviceOptions::default();
         crate::os::add_window_extensions(&mut options);
         options.gpu_times_from_host = true;
+        // VPHONE_PIXEL_INTERLOCK=0 makes the device without `VK_EXT_fragment_shader_interlock`, so
+        // framebuffer fetch goes through input attachments, the runtime's path for a device that
+        // has no interlock. A diagnostic for a driver that times out in the interlock's passes
+        // (reported on AMD's RX 9070 XT, atomsprout/vphone-windows issue 12).
+        if std::env::var("VPHONE_PIXEL_INTERLOCK").is_ok_and(|v| v == "0") {
+            use metal2vulkan::device::{VkExtension, VkFeature};
+            options
+                .withheld_features
+                .extend([VkFeature::FragmentShaderPixelInterlock, VkFeature::FragmentShaderSampleInterlock]);
+            options.withheld_extensions.insert(VkExtension::ExtFragmentShaderInterlock);
+            eprintln!(
+                "reims-vgpu: pixel interlock off (VPHONE_PIXEL_INTERLOCK=0): the device is made without VK_EXT_fragment_shader_interlock"
+            );
+        }
         options.policy = exact_policy(std::env::var("REIMS_VGPU_EXACT").ok().as_deref());
         if crate::answer::strict_process() {
             options.policy.pipeline_waits = metal2vulkan::device::PipelineWaitPolicy::Exact;
